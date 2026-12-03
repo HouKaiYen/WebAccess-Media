@@ -7,6 +7,13 @@ using WebAccess.Media;
 [Binding]
 public sealed class WindowsStartupSteps
 {
+    [Test]
+    public void SavingBeforeLogonAlwaysRequiresCredentialSetup()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.That(WebAccess.Media.Pages.StartupModel.TryConfigureWithoutPrompt(null!, StartupMode.BeforeLogon), Is.False);
+    }
+
     private object _originalBoot = null!;
     private object _originalTray = null!;
     private object _boot = null!;
@@ -63,6 +70,64 @@ public sealed class WindowsStartupSteps
         Assert.That((bool)((dynamic)_tray).Settings.Enabled, Is.True);
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void LogonStartupDoesNotUsePasswordAndKeepsBootTaskOnRegistrationFailure(bool fails)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("需要 Windows 排程模式。");
+            return;
+        }
+        WindowsStartupTasks tasks = new(@"C:\Test\WebAccess.Media.exe", @"C:\Test\data", "http://localhost:3008",
+            new Uri("http://localhost:3008"), "S-1-5-21-1-2-3-1000");
+        dynamic scheduler = new ExpandoObject();
+        dynamic folder = new ExpandoObject();
+        dynamic previousBoot = new ExpandoObject();
+        dynamic previousTray = new ExpandoObject();
+        previousBoot.Enabled = true;
+        previousTray.Definition = CreateDefinition();
+        previousTray.Enabled = true;
+        previousTray.GetSecurityDescriptor = (Func<int, string>)(_ => "D:P");
+        scheduler.GetFolder = (Func<string, object>)(_ => (object)folder);
+        scheduler.NewTask = (Func<int, object>)(_ => CreateDefinition());
+        folder.GetTask = (Func<string, object>)(name => name.Contains("開機監控") ? (object)previousBoot : previousTray);
+        folder.GetTasks = (Func<int, object[]>)(_ => []);
+
+        int registrations = 0;
+        Action<string, object, int, string, string?, int, string?> register = (name, definition, _, sid, password, logonType, _) =>
+        {
+            registrations++;
+            Assert.That(name, Does.Contain("登入通知區"));
+            Assert.That((bool)previousBoot.Enabled, Is.True);
+            Assert.That(logonType, Is.EqualTo(3));
+            Assert.That(password, Is.Null);
+            Assert.That(sid, Is.EqualTo("S-1-5-21-1-2-3-1000"));
+            dynamic task = definition;
+            object action = task.Actions.Item(1);
+            Assert.That((string)((dynamic)action).Path, Is.EqualTo(@"C:\Test\WebAccess.Media.exe"));
+            Assert.That((string)((dynamic)action).Arguments, Is.EqualTo(
+                "--urls \"http://localhost:3008\" --Storage:Directory \"C:\\Test\\data\" --Tray:Enabled true"));
+            if (fails) throw new COMException("測試排程註冊失敗。");
+        };
+        folder.RegisterTaskDefinition = register;
+
+        if (fails)
+        {
+            Assert.Throws<COMException>(() =>
+            {
+                if (OperatingSystem.IsWindows()) tasks.RegisterLogonOnly((object)scheduler);
+            });
+        }
+        else
+        {
+            tasks.RegisterLogonOnly((object)scheduler);
+        }
+
+        Assert.That(registrations, Is.EqualTo(1));
+        Assert.That((bool)previousBoot.Enabled, Is.EqualTo(fails));
+    }
+
     private static object CreateDefinition()
     {
         dynamic definition = new ExpandoObject();
@@ -77,6 +142,7 @@ public sealed class WindowsStartupSteps
         definition.Triggers.Item = (Func<int, object>)(_ => (object)trigger);
         definition.Actions = new ExpandoObject();
         definition.Actions.Create = (Func<int, object>)(_ => (object)action);
+        definition.Actions.Item = (Func<int, object>)(_ => (object)action);
         return definition;
     }
 }

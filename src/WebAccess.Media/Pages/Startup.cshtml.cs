@@ -11,7 +11,7 @@ namespace WebAccess.Media.Pages;
 public sealed class StartupModel(IServer server, IConfiguration configuration, ILogger<StartupModel> logger) : PageModel
 {
     public bool IsAvailable { get; private set; }
-    public bool IsEnabled { get; private set; }
+    public StartupMode Mode { get; private set; }
     public bool NeedsUpdate { get; private set; }
     [TempData] public string? Feedback { get; set; }
 
@@ -27,7 +27,7 @@ public sealed class StartupModel(IServer server, IConfiguration configuration, I
                 server.Features.Get<IServerAddressesFeature>()?.Addresses ?? [], configuration["Storage:Directory"]!);
             if (tasks is not null && System.IO.File.Exists(tasks.TrayExecutable))
             {
-                (IsEnabled, NeedsUpdate) = tasks.ReadState();
+                (Mode, NeedsUpdate) = tasks.ReadState();
                 IsAvailable = true;
             }
         }
@@ -38,12 +38,18 @@ public sealed class StartupModel(IServer server, IConfiguration configuration, I
         }
     }
 
-    public async Task<IActionResult> OnPostSaveAsync(bool enabled)
+    public async Task<IActionResult> OnPostSaveAsync(StartupMode? mode, bool refreshCredentials)
     {
         if (!OperatingSystem.IsWindows())
         {
             return RedirectToPage();
         }
+        if (!ModelState.IsValid || mode is null || !Enum.IsDefined(mode.Value))
+        {
+            Feedback = "請選擇啟動方式。";
+            return RedirectToPage();
+        }
+        StartupMode requested = refreshCredentials ? StartupMode.BeforeLogon : mode.Value;
         try
         {
             WindowsStartupTasks? tasks = WindowsTrayLauncher.GetStartupTasks(
@@ -52,26 +58,28 @@ public sealed class StartupModel(IServer server, IConfiguration configuration, I
             {
                 Feedback = "請在完整的 Windows 可攜套件中操作。";
             }
-            else if (tasks.TrySetEnabled(enabled))
+            else if (!refreshCredentials && TryConfigureWithoutPrompt(tasks, requested))
             {
-                Feedback = enabled ? "已開啟開機自動啟動。" : "已關閉開機自動啟動。目前的監控會繼續執行。";
+                Feedback = SavedMessage(requested);
             }
             else if (!Environment.UserInteractive || configuration.GetValue<bool>("Startup:Background"))
             {
-                Feedback = "建立或更新排程需要 Windows 桌面。請在本機桌面啟動可攜版後再設定。";
+                Feedback = "目前服務在背景執行，無法顯示 Windows 驗證視窗。請從通知區結束 WebAccess Media，再在桌面開啟 WebAccess.Media.exe 後儲存。";
             }
             else
             {
-                using Process? setup = Process.Start(tasks.CreateSetupProcess());
+                using Process? setup = Process.Start(tasks.CreateSetupProcess(requested));
                 if (setup is not null)
                 {
                     await setup.WaitForExitAsync(HttpContext.RequestAborted);
                 }
                 Feedback = setup?.ExitCode switch
                 {
-                    WindowsStartupTasks.SetupSucceeded => "已開啟開機自動啟動。",
+                    WindowsStartupTasks.SetupSucceeded => refreshCredentials ? "已更新開機排程的 Windows 登入憑證。" : SavedMessage(requested),
                     WindowsStartupTasks.SetupCancelled => "已取消 Windows 帳號驗證。",
-                    _ => "無法建立開機排程。請確認 Windows 登入密碼與帳號的批次登入權限後再試。"
+                    _ => requested == StartupMode.AtLogon
+                        ? "無法建立登入後啟動排程。請確認目前帳號有權管理工作排程。"
+                        : "無法建立開機排程。請確認 Windows 登入密碼與帳號的批次登入權限後再試。"
                 };
             }
         }
@@ -86,4 +94,27 @@ public sealed class StartupModel(IServer server, IConfiguration configuration, I
         }
         return RedirectToPage();
     }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    internal static bool TryConfigureWithoutPrompt(WindowsStartupTasks tasks, StartupMode mode)
+    {
+        if (mode == StartupMode.BeforeLogon) return false;
+        if (mode == StartupMode.Off) return tasks.TrySetWithoutCredentials(enableAtLogon: false);
+        try
+        {
+            if (!tasks.TrySetWithoutCredentials(enableAtLogon: true)) tasks.RegisterLogonOnly();
+            return true;
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or COMException { HResult: unchecked((int)0x80070005) })
+        {
+            return false;
+        }
+    }
+
+    private static string SavedMessage(StartupMode mode) => mode switch
+    {
+        StartupMode.AtLogon => "已設定登入 Windows 後自動啟動服務和通知區圖示。下次登入時生效。",
+        StartupMode.BeforeLogon => "已設定開機後、登入前自動啟動監控。",
+        _ => "已關閉自動啟動。"
+    };
 }

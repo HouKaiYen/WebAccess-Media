@@ -8,6 +8,13 @@ using System.Text;
 
 namespace WebAccess.Media;
 
+public enum StartupMode
+{
+    Off,
+    AtLogon,
+    BeforeLogon
+}
+
 [SupportedOSPlatform("windows")]
 internal sealed class WindowsStartupTasks(string executable, string storage, string urls, Uri localAddress, string userSid)
 {
@@ -31,10 +38,12 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
     private string ScheduleId { get; } = HashId($"{executable.ToUpperInvariant()}|{userSid}");
     private string BootTask => $"{BootTaskPrefix}{ScheduleId})";
     private string TrayTask => $"{TrayTaskPrefix}{ScheduleId})";
-    private string BootArguments => $"--urls {Quote(urls)} --Storage:Directory {Quote(storage)} --Startup:Background true";
+    private string ServiceArguments => $"--urls {Quote(urls)} --Storage:Directory {Quote(storage)}";
+    private string BootArguments => $"{ServiceArguments} --Startup:Background true";
+    private string LogonArguments => $"{ServiceArguments} --Tray:Enabled true";
     private string TrayArguments => $"--watch-startup \"{localAddress.AbsoluteUri}\" {InstanceId}";
 
-    public ProcessStartInfo CreateSetupProcess()
+    public ProcessStartInfo CreateSetupProcess(StartupMode mode)
     {
         ProcessStartInfo start = new(TrayExecutable) { UseShellExecute = true, Verb = "runas" };
         start.ArgumentList.Add("--configure-startup");
@@ -42,39 +51,41 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
         start.ArgumentList.Add(urls);
         start.ArgumentList.Add(localAddress.AbsoluteUri);
         start.ArgumentList.Add(userSid);
+        if (mode == StartupMode.AtLogon) start.ArgumentList.Add("--logon-only");
         return start;
     }
 
-    public (bool IsEnabled, bool NeedsUpdate) ReadState()
+    public (StartupMode Mode, bool NeedsUpdate) ReadState()
     {
         dynamic folder = Connect();
         dynamic? background = FindTask(folder, BootTask);
         dynamic? tray = FindTask(folder, TrayTask);
-        bool currentEnabled = background is not null && tray is not null && (bool)background.Enabled && (bool)tray.Enabled;
+        bool bootEnabled = background is not null && (bool)background.Enabled;
+        bool trayEnabled = tray is not null && (bool)tray.Enabled;
         bool legacyEnabled = FindLegacyTasks((object)folder).Any(IsTaskEnabled);
-        bool needsUpdate = legacyEnabled || (currentEnabled && !MatchesCurrentActions(background!, tray!));
-        return (currentEnabled || legacyEnabled, needsUpdate);
+        if (trayEnabled && MatchesAction(tray!, executable))
+        {
+            return (StartupMode.AtLogon, legacyEnabled || bootEnabled || !MatchesAction(tray!, executable, LogonArguments));
+        }
+        if (bootEnabled || trayEnabled || legacyEnabled)
+        {
+            return (StartupMode.BeforeLogon, legacyEnabled || !bootEnabled || !trayEnabled || !MatchesCurrentActions(background!, tray!));
+        }
+        return (StartupMode.Off, false);
     }
 
-    public bool TrySetEnabled(bool enabled)
+    public bool TrySetWithoutCredentials(bool enableAtLogon)
     {
         dynamic folder = Connect();
         dynamic? background = FindTask(folder, BootTask);
         dynamic? tray = FindTask(folder, TrayTask);
-        if (enabled)
+        if (enableAtLogon && (tray is null || !MatchesAction(tray, executable, LogonArguments)))
         {
-            if (background is null || tray is null)
-            {
-                return false;
-            }
-            if (!MatchesCurrentActions(background, tray))
-            {
-                return false;
-            }
+            return false;
         }
         List<(object Task, bool Enabled)> changes = GetLegacyDisableChanges((object)folder);
-        if (tray is not null) changes.Add((tray, enabled));
-        if (background is not null) changes.Add((background, enabled));
+        if (tray is not null) changes.Add((tray, enableAtLogon));
+        if (background is not null) changes.Add((background, false));
         Stack<(object Task, bool Enabled)> applied = new();
         try
         {
@@ -90,14 +101,18 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
 
     public void Register(string account, string password) => Register((object)ConnectService(), account, password);
 
-    internal void Register(object scheduler, string account, string password)
+    public void RegisterLogonOnly() => RegisterLogonOnly((object)ConnectService());
+
+    internal void RegisterLogonOnly(object scheduler) => Register(scheduler, null, null);
+
+    internal void Register(object scheduler, string? account, string? password)
     {
         dynamic service = scheduler;
         dynamic folder = service.GetFolder(@"\");
-        dynamic logon = CreateDefinition(service, TaskTriggerLogon, TrayExecutable, TrayArguments);
+        bool logonOnly = account is null;
+        dynamic logon = CreateDefinition(service, TaskTriggerLogon, logonOnly ? executable : TrayExecutable,
+            logonOnly ? LogonArguments : TrayArguments);
         logon.Triggers.Item(1).UserId = userSid;
-        dynamic boot = CreateDefinition(service, TaskTriggerBoot, executable, BootArguments);
-        boot.Triggers.Item(1).Delay = "PT20S";
 
         string acl = $"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{userSid})";
         dynamic? previousTray = FindTask(folder, TrayTask);
@@ -105,6 +120,13 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
         string? previousAcl = previousTray is null ? null : (string)previousTray.GetSecurityDescriptor(4);
         if (previousDefinition is not null) previousDefinition.Settings.Enabled = previousTray!.Enabled;
         List<(object Task, bool Enabled)> changes = GetLegacyDisableChanges((object)folder);
+        if (logonOnly && FindTask(folder, BootTask) is object previousBoot) changes.Add((previousBoot, false));
+        dynamic? boot = null;
+        if (!logonOnly)
+        {
+            boot = CreateDefinition(service, TaskTriggerBoot, executable, BootArguments);
+            boot.Triggers.Item(1).Delay = "PT20S";
+        }
         Stack<(object Task, bool Enabled)> applied = new();
         bool trayRegistered = false;
         try
@@ -114,8 +136,11 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
             trayRegistered = true;
             ApplyEnabledState(changes, applied);
             // 開機任務最後才更新，避免前面的任務註冊失敗時中斷原本的監控。
-            folder.RegisterTaskDefinition(BootTask, boot, TaskCreateOrUpdate, account, password,
-                TaskLogonPassword, acl);
+            if (boot is not null)
+            {
+                folder.RegisterTaskDefinition(BootTask, boot, TaskCreateOrUpdate, account, password,
+                    TaskLogonPassword, acl);
+            }
         }
         catch
         {
@@ -180,7 +205,10 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
                 continue;
             }
             dynamic action = definition.Actions.Item(1);
-            if ((int)action.Type == TaskActionExec && string.Equals((string)action.Path, path, StringComparison.OrdinalIgnoreCase) &&
+            if ((int)action.Type == TaskActionExec &&
+                (string.Equals((string)action.Path, path, StringComparison.OrdinalIgnoreCase) ||
+                    name.StartsWith(TrayTaskPrefix, StringComparison.Ordinal) &&
+                    string.Equals((string)action.Path, executable, StringComparison.OrdinalIgnoreCase)) &&
                 IsCurrentAccount((string)definition.Principal.UserId))
             {
                 yield return task;
@@ -226,11 +254,14 @@ internal sealed class WindowsStartupTasks(string executable, string storage, str
         return definition;
     }
 
-    private static bool MatchesAction(dynamic task, string path, string arguments)
+    private static bool MatchesAction(dynamic task, string path, string? arguments = null)
     {
-        dynamic action = task.Definition.Actions.Item(1);
-        return string.Equals((string)action.Path, path, StringComparison.OrdinalIgnoreCase) &&
-            string.Equals((string)action.Arguments, arguments, StringComparison.Ordinal);
+        dynamic actions = task.Definition.Actions;
+        if ((int)actions.Count != 1) return false;
+        dynamic action = actions.Item(1);
+        return (int)action.Type == TaskActionExec &&
+            string.Equals((string)action.Path, path, StringComparison.OrdinalIgnoreCase) &&
+            (arguments is null || string.Equals((string)action.Arguments, arguments, StringComparison.Ordinal));
     }
 
     private static string Quote(string value)
