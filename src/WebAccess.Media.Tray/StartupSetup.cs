@@ -17,14 +17,14 @@ internal static class StartupSetup
     {
         try
         {
-            if (args.Length != 5 || !Path.IsPathFullyQualified(args[1]) || args[2].Contains('"') ||
+            bool logonOnly = args.Length == 6 && args[5] == "--logon-only";
+            if ((args.Length != 5 && !logonOnly) || !Path.IsPathFullyQualified(args[1]) || args[2].Contains('"') ||
                 !Uri.TryCreate(args[3], UriKind.Absolute, out Uri? address) || !address.IsLoopback ||
                 address.Scheme is not ("http" or "https"))
             {
                 return WindowsStartupTasks.SetupFailed;
             }
             SecurityIdentifier sid = new(args[4]);
-            string account = sid.Translate(typeof(NTAccount)).Value;
             string directory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
             string executable = Path.Combine(directory, "WebAccess.Media.exe");
             if (!File.Exists(executable))
@@ -32,6 +32,12 @@ internal static class StartupSetup
                 return WindowsStartupTasks.SetupFailed;
             }
             WindowsStartupTasks tasks = new(executable, args[1], args[2], address, sid.Value);
+            if (logonOnly)
+            {
+                tasks.RegisterLogonOnly();
+                return WindowsStartupTasks.SetupSucceeded;
+            }
+            string account = sid.Translate(typeof(NTAccount)).Value;
             StringBuilder user = new(account, 514);
             StringBuilder password = new(257);
             CredentialDialog dialog = new()
