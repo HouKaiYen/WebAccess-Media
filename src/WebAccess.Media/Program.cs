@@ -39,7 +39,7 @@ if (string.IsNullOrWhiteSpace(builder.Configuration["urls"]) && (hasServerSettin
             return;
         }
     }
-    builder.Configuration["urls"] = $"http://127.0.0.1:{port}";
+    builder.Configuration["urls"] = $"http://0.0.0.0:{port}";
 }
 if (isDesktopLaunch)
 {
